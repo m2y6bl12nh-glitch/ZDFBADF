@@ -32,6 +32,7 @@ T_START = (
 
 T_HELP = (
     "🌟 بعض الأوامر الخاصة بك:\n\n"
+    "💬 للرد على أي رسالة وصلتك : قم بالرد عليها مباشرة داخل البوت ، والهوية تبقى مخفية للطرفين .\n\n"
     "▪️ /ban - حظر - مع الرد على الرسالة\n"
     "◾ /unban - رفع الحظر - مع الرد على الرسالة\n"
     "⚪ /unbanall - لرفع الحظر عن جميع المحظورين\n"
@@ -97,6 +98,10 @@ def setup():
             " PRIMARY KEY(owner, mid));"
             "CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY, v TEXT);"
         )
+        try:
+            DB.execute("ALTER TABLE mapm ADD COLUMN oside INTEGER DEFAULT 1")
+        except sqlite3.OperationalError:
+            pass
         DB.commit()
 
 
@@ -250,13 +255,14 @@ def sess_clear(uid):
     run("DELETE FROM sess WHERE uid=?", (uid,))
 
 
-def map_add(owner, mid, sender):
-    run("INSERT OR REPLACE INTO mapm(owner,mid,sender,ts) VALUES(?,?,?,?)", (owner, mid, sender, int(time.time())))
+def map_add(chat, mid, peer, oside=1):
+    run("INSERT OR REPLACE INTO mapm(owner,mid,sender,ts,oside) VALUES(?,?,?,?,?)",
+        (chat, mid, peer, int(time.time()), oside))
 
 
-def map_get(owner, mid):
-    r = qone("SELECT sender FROM mapm WHERE owner=? AND mid=?", (owner, mid))
-    return r[0] if r else None
+def map_get(chat, mid):
+    r = qone("SELECT sender, COALESCE(oside,1) FROM mapm WHERE owner=? AND mid=?", (chat, mid))
+    return (r[0], r[1]) if r else None
 
 
 def send_link(chat, mid=None):
@@ -312,8 +318,9 @@ def deliver(m, uid, owner):
         sess_clear(uid)
         send(uid, "🚫 لقد تم حظرك من قبل صاحب هذا الرابط ، لا يمكنك مراسلته .", kb_remove())
         return
+    tip = "\n\n💬 للرد عليه بسرية تامة : قم بالرد على هذه الرسالة .\n🚫 للحظر : قم بالرد بالأمر /ban"
     if uid == ADMIN_ID or owner != ADMIN_ID or not show_sender_on():
-        header = "📩 وصلتك رسالة جديدة بسرية تامة .\n\n💡 للحظر : قم بالرد على الرسالة بالأمر /ban"
+        header = "📩 وصلتك رسالة جديدة بسرية تامة ." + tip
     else:
         u = qone("SELECT name, uname FROM users WHERE id=?", (uid,))
         nm = esc(u[0] if u else "مستخدم")
@@ -321,7 +328,7 @@ def deliver(m, uid, owner):
         header = ("📩 وصلتك رسالة جديدة\n\n"
                   "👤 المرسل : <a href=\"tg://user?id=" + str(uid) + "\">" + nm + "</a>\n"
                   "🔗 المعرّف : " + esc(un) + "\n"
-                  "🆔 الآيدي : <code>" + str(uid) + "</code>")
+                  "🆔 الآيدي : <code>" + str(uid) + "</code>" + tip)
     r1 = send(owner, header)
     if not r1.get("ok"):
         send(uid, "⚠️ تعذّر إيصال رسالتك إلى صاحب الرابط ، ربما أوقف البوت .")
@@ -331,11 +338,30 @@ def deliver(m, uid, owner):
     if not r2.get("ok"):
         send(uid, "⚠️ تعذّر إرسال هذا النوع من المحتوى ، جرّب رسالة أخرى .")
         return
-    map_add(owner, r1["result"]["message_id"], uid)
-    map_add(owner, r2["result"]["message_id"], uid)
+    map_add(owner, r1["result"]["message_id"], uid, 1)
+    map_add(owner, r2["result"]["message_id"], uid, 1)
     run("UPDATE users SET got=COALESCE(got,0)+1 WHERE id=?", (owner,))
     run("UPDATE users SET sent=COALESCE(sent,0)+1 WHERE id=?", (uid,))
     send(uid, "✅ تم إرسال رسالتك بنجاح وبسرية تامة .\n\n◾ تستطيع إرسال المزيد ، أو الضغط على زر ( " + BTN_CANCEL + " ) للخروج .", kb_cancel())
+
+
+def reply_back(m, uid, target):
+    if is_banned(target, uid):
+        send(uid, "🚫 لا يمكنك مراسلة هذا الشخص .")
+        return
+    head = ("📬 وصلك رد من ( " + esc(display_name(uid)) + " )\n\n"
+            "💬 للرد عليه : قم بالرد على هذه الرسالة ، وهويتك تبقى مخفية .")
+    r1 = send(target, head)
+    if not r1.get("ok"):
+        send(uid, "⚠️ تعذّر إيصال ردّك ، ربما أوقف الطرف الآخر البوت .")
+        return
+    r2 = api("copyMessage", chat_id=target, from_chat_id=uid, message_id=m["message_id"])
+    if not r2.get("ok"):
+        send(uid, "⚠️ تعذّر إرسال هذا النوع من المحتوى ، جرّب رسالة أخرى .")
+        return
+    map_add(target, r1["result"]["message_id"], uid, 0)
+    map_add(target, r2["result"]["message_id"], uid, 0)
+    send(uid, "✅ تم إرسال ردّك بنجاح .")
 
 
 def cmd_start(m, uid, payload):
@@ -378,10 +404,11 @@ def cmd_ban(m, uid, unban=False):
     if not r:
         send(uid, "⚠️ استخدم هذا الأمر بالرد على الرسالة التي وصلتك .")
         return
-    target = map_get(uid, r["message_id"])
-    if not target:
+    info = map_get(uid, r["message_id"])
+    if not info:
         send(uid, "⚠️ لم أتعرّف على المرسل ، تأكد من الرد على رسالة وصلتك عبر البوت .")
         return
+    target = info[0]
     if unban:
         run("DELETE FROM bans WHERE owner=? AND target=?", (uid, target))
         send(uid, "✅ تم رفع الحظر عن هذا المرسل .")
@@ -402,10 +429,11 @@ def cmd_report(m, uid):
     if not r:
         send(uid, "⚠️ استخدم هذا الأمر بالرد على الرسالة المخالفة التي وصلتك .")
         return
-    target = map_get(uid, r["message_id"])
-    if not target:
+    mi = map_get(uid, r["message_id"])
+    if not mi:
         send(uid, "⚠️ لم أتعرّف على المرسل ، تأكد من الرد على رسالة وصلتك عبر البوت .")
         return
+    target = mi[0]
     info = ("⚠️ بلاغ جديد\n\n"
             "👤 المُبلِّغ : <code>" + str(uid) + "</code>\n"
             "🚫 المُبلَّغ عنه : <code>" + str(target) + "</code>")
@@ -459,6 +487,16 @@ def on_message(m):
     if text.strip() == BTN_CANCEL:
         cmd_exit(uid)
         return
+    rep = m.get("reply_to_message")
+    if rep:
+        info = map_get(uid, rep["message_id"])
+        if info:
+            peer, oside = info
+            if oside:
+                reply_back(m, uid, peer)
+            else:
+                deliver(m, uid, peer)
+            return
     owner = sess_of(uid)
     if owner is None:
         send(uid, T_START, kb_main())
