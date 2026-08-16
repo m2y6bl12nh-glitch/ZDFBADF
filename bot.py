@@ -71,7 +71,21 @@ T_ENTER = (
 )
 
 LOCK = threading.RLock()
-DB = sqlite3.connect(DB_PATH, check_same_thread=False)
+
+
+def open_db():
+    global DB_PATH
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        return sqlite3.connect(DB_PATH, check_same_thread=False)
+    except Exception as e:
+        alt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "saraha.db")
+        print("db fallback (" + repr(e) + ") -> " + alt, flush=True)
+        DB_PATH = alt
+        return sqlite3.connect(DB_PATH, check_same_thread=False)
+
+
+DB = open_db()
 DB.execute("PRAGMA journal_mode=WAL")
 
 USER_LOCKS = {}
@@ -585,7 +599,7 @@ def health_server():
 
 def main():
     global BOT_USERNAME
-    os.makedirs(DATA_DIR, exist_ok=True)
+    print("db: " + DB_PATH, flush=True)
     setup()
     run("DELETE FROM mapm WHERE ts < ?", (int(time.time()) - 180 * 86400,))
     health_server()
